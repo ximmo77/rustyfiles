@@ -801,8 +801,8 @@ struct FolderRules {
 }
 
 /// A program (or a shortcut to one) is started with the files as its arguments. A shortcut to a folder takes them like a folder, by
-/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. Never
-/// elevated: a program that asks for administrator rights is not started from here.
+/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. A
+/// program that asks for administrator rights is started through the shell, where Windows asks the user (UAC), as in a folder window.
 fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx: &mut Context<DesktopView>) {
     enum Outcome {
         Started,
@@ -830,14 +830,20 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
         };
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
-            cmd.raw_arg(extra);
+            cmd.raw_arg(&extra);
         }
         cmd.args(&files);
         if cwd.is_dir() {
-            cmd.current_dir(cwd);
+            cmd.current_dir(&cwd);
         }
         match cmd.spawn() {
             Ok(_) => Outcome::Started,
+            Err(e) if rf_win::shell::needs_admin(&e) => {
+                let files: Vec<std::ffi::OsString> = files.iter().map(|f| f.clone().into_os_string()).collect();
+                let started = rf_win::shell::arguments_text(&files)
+                    .and_then(|files| rf_win::shell::start_with_prompt(&exe, format!("{} {files}", extra.trim()).trim(), Some(cwd.as_path()).filter(|d| d.is_dir())));
+                started.map_or_else(|e| Outcome::Failed(format!("{e:#}")), |_| Outcome::Started)
+            }
             Err(e) => Outcome::Failed(e.to_string()),
         }
     };

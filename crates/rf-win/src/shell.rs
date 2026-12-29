@@ -493,6 +493,48 @@ fn command_line(args: &[String]) -> String {
     args.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 
+/// Whether starting a program failed only because it asks for administrator rights: `CreateProcess` never shows Windows' prompt (UAC),
+/// it refuses with this error, and [`start_with_prompt`] is the way to start such a program.
+pub fn needs_admin(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_ELEVATION_REQUIRED.0 as i32)
+}
+
+/// `args` as one text for [`start_with_prompt`]. A name that is no valid text is refused: changed, it would be another file.
+pub fn arguments_text(args: &[std::ffi::OsString]) -> anyhow::Result<String> {
+    let args = args.iter().map(|a| a.to_str().map(str::to_string).ok_or_else(|| anyhow::anyhow!("Invalid file name"))).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(command_line(&args))
+}
+
+/// Starts `program` through the shell, which asks for the administrator rights the program wants with Windows' own prompt, as Explorer
+/// does. The verb is "open", so the rights come from the program's own wish and never from us. The user's No is not an error. Blocks
+/// while the prompt is up: never on the interface's thread.
+pub fn start_with_prompt(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+    ensure_com();
+    let file = crate::wide::wide(program);
+    let args = crate::wide::wide(args);
+    let dir = dir.filter(|d| !d.as_os_str().is_empty()).map(crate::wide::wide);
+    let (mon_mask, monitor) = launch_monitor();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        Anonymous: monitor,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+        r => Ok(r?),
+    }
+}
+
 /// The arguments that make a terminal `program` (its file name, lower case) start in `dir`, for the ones that do not take the folder
 /// they are started in (Cmder and ConEmu keep their own start folder). Others are only started in `dir`.
 ///

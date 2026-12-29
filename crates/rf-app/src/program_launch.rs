@@ -143,6 +143,10 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
         anyhow::ensure!(powershell_runs_a_file(&all), "{}", tx("Dosya yollarını geçirmek için PowerShell -File kullanın.", "Use PowerShell -File to pass file paths."));
     }
     let mut command = std::process::Command::new(&exe);
+    #[cfg(windows)]
+    let all: Vec<OsString> = existing.iter().cloned().chain(arguments.iter().map(|a| match a {
+        Arg::Text(t) | Arg::Path(t) => t.clone(),
+    })).collect();
     command.args(existing);
     for a in arguments {
         match a {
@@ -155,10 +159,20 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
             }
         }
     }
-    if let Some(dir) = working_dir.filter(|p| p.is_dir()).or(folder).or_else(|| exe.parent().map(Path::to_path_buf)) {
+    let dir = working_dir.filter(|p| p.is_dir()).or(folder).or_else(|| exe.parent().map(Path::to_path_buf));
+    if let Some(dir) = &dir {
         command.current_dir(dir);
     }
-    command.spawn()?;
+    match command.spawn() {
+        Ok(_) => {}
+        // A program that asks for administrator rights: files dropped on it ended in "The requested operation requires elevation".
+        // The shell starts it and Windows asks. An .exe only: cmd reads a batch file's arguments by rules of its own.
+        #[cfg(windows)]
+        Err(e) if rf_win::shell::needs_admin(&e) && !to_cmd && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("com")) => {
+            rf_win::shell::start_with_prompt(&exe, &rf_win::shell::arguments_text(&all)?, dir.as_deref())?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(None)
 }
 
@@ -223,6 +237,34 @@ mod tests {
         assert!(!ok(&["-commandw", "x"]));
         assert!(!ok(&["-EncodedCommand", "AAA"]));
         assert!(!ok(&["-NoProfile"]), "no -File at all");
+    }
+
+    /// Files dropped on a program that asks for administrator rights ended in "requires elevation" (740). The prompt itself needs a
+    /// person; this starts a program that wants no rights the same way, and looks at what arrives there.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_through_the_shell_gets_the_paths_whole() {
+        assert!(rf_win::shell::needs_admin(&std::io::Error::from_raw_os_error(740)));
+        assert!(!rf_win::shell::needs_admin(&std::io::Error::from_raw_os_error(5)));
+        let paths: Vec<std::ffi::OsString> = [r"C:\a b\x & y (1).txt", r"D:\", r"C:\c d\", r"C:\plain.txt", r"C:\%TEMP%\ü 字.txt"].iter().map(|s| s.into()).collect();
+        let text = rf_win::shell::arguments_text(&paths).unwrap();
+        assert_eq!(super::split_arguments(&text).unwrap(), paths, "{text}");
+
+        let dir = std::env::temp_dir().join(format!("rf-shell-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("in put.txt"), "shell data").unwrap();
+        let cmd = std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let args: Vec<std::ffi::OsString> = ["/c", "copy", "/Y", "in put.txt", "out put.txt"].iter().map(|s| s.into()).collect();
+        rf_win::shell::start_with_prompt(&cmd, &rf_win::shell::arguments_text(&args).unwrap(), Some(&dir)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::fs::read_to_string(dir.join("out put.txt")).unwrap_or_default() != "shell data" {
+            assert!(std::time::Instant::now() < until, "the program did not get its arguments or its folder");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        while std::fs::remove_dir_all(&dir).is_err() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(rf_win::shell::start_with_prompt(&dir.join("missing.exe"), "", None).is_err());
     }
 
     /// Issue 1290: `cmd /c ... {selection}` with "a(bc).txt" was refused. The path goes to cmd in quotes now, where the parentheses
