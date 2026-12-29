@@ -191,7 +191,7 @@ impl DesktopView {
                         .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
             });
         let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, dock_pin };
-        let items: Vec<Item> = item_menu(&kinds, ctx)
+        let mut items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
@@ -199,6 +199,10 @@ impl DesktopView {
                 Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
             })
             .collect();
+        // right under Open, as in Explorer: a program, or a shortcut to one
+        if single && !self.read_only() && let [path] = self.paths_of(&ids).as_slice() && let Some(row) = crate::ctx_menu::admin_row(path) {
+            items.insert(1.min(items.len()), row);
+        }
         let q = item_quick(&kinds, ctx);
         let quick = vec![
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))),

@@ -475,6 +475,9 @@ impl FolderView {
         let prefs = cx.global::<crate::settings::Settings>();
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
         let mut v: Vec<Item> = Vec::new();
+        // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
+        // with Settings › General › "Always show every command" (the full menus are long).
+        let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
 
         let open_icon = if explorer_theme {
             items
@@ -504,10 +507,9 @@ impl FolderView {
         } else {
             icon(L::SquareArrowOutUpRight)
         };
-        // (the row of Open, which a variant of it can sit beside: in a new tab for a folder, as administrator for a program)
-        let mut open_row = None;
+        // The order is Explorer's (Windows 11): Open and its variants, a row each (as administrator for a program, in a new tab for a
+        // folder), Open with, Pin, Compress, Copy path and Properties; rustyfiles' own commands are a block of their own below them.
         if mp.open {
-            open_row = Some(v.len());
             v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
         }
         // a shortcut's "Open file location" right under Open, as in Explorer (issue 317): its target's folder, with the target selected
@@ -535,13 +537,7 @@ impl FolderView {
             let (a, bg, b) = (opened.clone(), opened.clone(), opened);
             if mp.open_in_new_tab {
                 let run = act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInNewTab(Location::Path(a.clone()))));
-                // With "Open in new tab in background" also shown, both are rows, so the background one sits right below its sibling.
-                match open_row {
-                    Some(ix) if !mp.open_in_background_tab => {
-                        v[ix] = v[ix].clone().side(L::SquarePlus, t!("Yeni sekmede aç"), false, run)
-                    }
-                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run)),
-                }
+                v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run));
             }
             if mp.open_in_background_tab {
                 let run = act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInBackgroundTab(Location::Path(bg.clone()))));
@@ -583,35 +579,35 @@ impl FolderView {
                 .hint(crate::keymap_editor::menu_keys("Ctrl+V", cx)),
             );
         }
-        // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
-        if send_to_fits(items, cx) {
-            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
-        }
         // (Home's recent item with rustyfiles' own menu too: the folder a recent file is in)
         if (self.is_search() || matches!(self.location(), Location::Home)) && items.len() == 1 {
             let p = items[0].clone();
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| v.show_location(&p, cx))));
         }
-        v.push(Item::Separator);
+        // `main` is Explorer's part; what comes next is ours and is put below it
+        let mut main = std::mem::take(&mut v);
+        let mut path_row = None;
+        // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
+        if send_to_fits(items, cx) {
+            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
+        }
         if mp.copy_path {
             // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
             // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
-            v.push(
-                Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx)))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx))
+            let mut row = Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx));
+            if full {
+                row = row
                     .side(L::Quote, t!("Tırnak içinde kopyala"), false, act(me, |v, _, cx| v.copy_path_with(true, cx)))
                     // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
-                    .side_keys("Ctrl+Alt+C"),
-            );
+                    .side_keys("Ctrl+Alt+C");
+            }
+            path_row = Some(row);
             let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
-            if has_files {
+            if has_files && full {
                 row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
             }
             v.push(row);
         }
-        // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
-        // with Settings › General › "Always show every command" (the full menus are long).
-        let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
         if full && !in_archive {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)));
             // which programs hold these open (the reason a delete or a move says another program uses a file)
@@ -640,12 +636,12 @@ impl FolderView {
         match pin_kind(items, single_dir).filter(|_| mp.pin) {
             Some(false) => {
                 let d = target_dir.clone();
-                v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+                main.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
             }
             // a shortcut: the folder it points at, read when pressed (issue 1325)
             Some(true) => {
                 let link = items[0].clone();
-                v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin_shortcut(link.clone(), cx))));
+                main.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin_shortcut(link.clone(), cx))));
             }
             None => {}
         }
@@ -760,19 +756,8 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
-                let run = move |_: &mut Window, _: &mut App| {
-                    let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
-                            log::warn!("runas: {e:#}");
-                        }
-                    });
-                };
-                match open_row {
-                    Some(ix) => v[ix] = v[ix].clone().side(L::ShieldCheck, t!("Yönetici olarak çalıştır"), true, run),
-                    None => v.push(Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), run)),
-                }
+            } else if !in_archive && let Some(row) = admin_row(&p) {
+                v.push(row);
             }
         }
         if !items.is_empty() && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
@@ -805,8 +790,7 @@ impl FolderView {
                 });
             }));
         }
-        raise(&mut v, type_from, &mut type_at);
-        v.push(Item::Separator);
+        raise(&mut v, type_from, &mut main, &mut type_at);
 
         // archives
         if mp.compress && !in_archive {
@@ -815,7 +799,7 @@ impl FolderView {
             let quick_items = items.to_vec();
             let sub_items = compress_menu(items);
             // (a click on the row compresses at once in the format chosen in Settings; hovering shows the other ways)
-            v.push(match quick_compress_format(quick) {
+            main.push(match quick_compress_format(quick) {
                 Some(f) => Item::sub_click(t!("Sıkıştır"), compress_icon, sub_items, move |_, cx| quick_compress(cx, quick_items.clone(), f)),
                 None => Item::sub(t!("Sıkıştır"), compress_icon, sub_items),
             });
@@ -823,7 +807,7 @@ impl FolderView {
         // the converter's rows (pictures, archives, text and documents, PDF pages, tables, audio, video): the same rows the convert
         // ring offers while dragging
         if mp.convert && !in_archive && let Some(rows) = convert_rows(items) {
-            v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), rows));
+            main.push(Item::sub(t!("Dönüştür"), icon(L::Replace), rows));
         }
         // a .torrent file, with HyperDownload installed: downloaded next to it
         if items.len() == 1
@@ -858,7 +842,7 @@ impl FolderView {
                 None => Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
             });
         }
-        raise(&mut v, extract_from, &mut type_at);
+        raise(&mut v, extract_from, &mut main, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
         if let rf_core::history::Location::Tag(id) = self.location().clone() {
             let paths = items.to_vec();
@@ -901,6 +885,13 @@ impl FolderView {
                     .side(L::MoveRight, t!("Diğer panele taşı"), false, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))),
             );
         }
+        main.extend(path_row);
+        if mp.properties {
+            main.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
+        }
+        main.push(Item::Separator);
+        main.append(&mut v);
+        let mut v = main;
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
             v.push(Item::Separator);
             let d = target_dir.clone();
@@ -942,17 +933,19 @@ impl FolderView {
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme && mp.properties {
-            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
-        }
         let mut quick = self.quick_clipboard(me, true);
         if explorer_theme {
-            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
+            quick.retain(|q| q.icon != L::ClipboardPaste);
+        }
+        // (Properties is a row, as in Explorer; the button stays only where the row is switched off)
+        if mp.properties {
+            quick.retain(|q| q.icon != L::Wrench);
         }
         if in_archive {
             // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
         }
+        let mut v = tidy_separators(v);
         own_access_keys(&mut v);
         Menu { quick, items: v }
     }
@@ -1106,15 +1099,37 @@ fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     row.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(d.clone()))
 }
 
+/// Explorer's "Run as administrator" for a program, or for a shortcut to one; `None` for anything else. A shortcut is read on the shell
+/// thread and waited for a moment only: one whose drive does not answer gets no row rather than a menu that does not open.
+pub(crate) fn admin_row(p: &std::path::Path) -> Option<Item> {
+    let runs = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        let link = p.to_path_buf();
+        rf_win::sta::call(std::time::Duration::from_millis(150), move || rf_win::shortcut::resolve(&link).is_ok_and(|i| rf_win::fileactions::is_runnable(&i.target))).unwrap_or(false)
+    } else {
+        rf_win::fileactions::is_runnable(p)
+    };
+    let p = p.to_path_buf();
+    runs.then(|| {
+        Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), move |_, _| {
+            let p = p.clone();
+            rf_win::sta::run(move |owner| {
+                if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
+                    log::warn!("runas: {e:#}");
+                }
+            });
+        })
+    })
+}
+
 /// "Geri al: Silme", or plain "Geri al" when there is nothing to undo.
-/// Moves the rows added since `from` up to row `to`, and `to` past them.
+/// Moves the rows added to `v` since `from` up into `main` at row `to`, and `to` past them.
 ///
 /// WHY (issue 310): the commands of the file's own type (Install, Mount, Extract, Run as administrator) are what a right click on
 /// such a file is usually for, and they sat in the second and third blocks, below Copy path and Compress.
-fn raise(v: &mut Vec<Item>, from: usize, to: &mut usize) {
+fn raise(v: &mut Vec<Item>, from: usize, main: &mut Vec<Item>, to: &mut usize) {
     let moved: Vec<Item> = v.drain(from..).collect();
     let n = moved.len();
-    v.splice(*to..*to, moved);
+    main.splice(*to..*to, moved);
     *to += n;
 }
 

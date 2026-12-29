@@ -2617,7 +2617,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Benzer komutlar satırın yanında düğme olarak", "Variants as buttons beside their command"),
     ("Sağ tık menüsünde her zaman tüm komutlar", "Always show every command in the right-click menu"),
     ("Kapalıyken seyrek kullanılan komutlar (Çoğalt, Kullanan programlar, Kalıcı olarak sil, Kısayol oluştur, takma ad, disk kullanımı…) menüde gösterilmez; Shift+sağ tık hepsini gösterir.", "Off, the commands needed less often (Duplicate, Programs using it, Delete permanently, Create shortcut, alias, disk usage…) are left out of the menu; Shift+right-click shows them all."),
-    ("Sağ tık menüsünde yönetici olarak çalıştırma, yeni sekmede açma, sola döndürme ve diğer panele taşıma, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.", "In the right-click menu, running as administrator, opening in a new tab, turning left and moving to the other pane are small buttons at the left of their main command's row. Off, each is a row of its own."),
+    ("Sağ tık menüsünde diğer panele taşıma, terminali yönetici olarak açma ve (tüm komutlar gösterilirken) yolu tırnak içinde kopyalama, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.", "In the right-click menu, moving to the other pane, opening the terminal as administrator and (with every command shown) copying a path in quotation marks are small buttons at the left of their main command's row. Off, each is a row of its own."),
     ("Yalnızca kenar çubuğunda gizle", "Hide from the sidebar only"),
     ("Kenar çubuğunda gizlenen konumlar", "Places hidden from the sidebar"),
     ("Ağ sürücülerinde de hesapla", "On network drives too"),

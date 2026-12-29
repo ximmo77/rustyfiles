@@ -2319,7 +2319,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::PanelLeftOpen,
         t!("Benzer komutlar satırın yanında düğme olarak"),
-        Some(t!("Sağ tık menüsünde yönetici olarak çalıştırma, yeni sekmede açma, sola döndürme ve diğer panele taşıma, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.")),
+        Some(t!("Sağ tık menüsünde diğer panele taşıma, terminali yönetici olarak açma ve (tüm komutlar gösterilirken) yolu tırnak içinde kopyalama, ana komutun satırının solunda küçük bir düğmedir. Kapalıyken her biri ayrı bir satırdır.")),
         sw("menu-side", p, s.menu_side_buttons, |s, v| s.menu_side_buttons = v),
     ));
     v.push(card(
