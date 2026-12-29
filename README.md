@@ -1,3 +1,14 @@
+> [!NOTE]
+> **This is an unofficial fork of [gelenmedya/rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel**, based on its commit
+> `48f83e5` (1.3.3). For the original program, its installer and support, go there. The badges and downloads below are the original's.
+>
+> What this branch (`offline`) changes:
+> - No automatic updates and no connections to GitHub for add-ons and themes.
+> - Files dropped on a program that needs administrator rights: Windows asks (UAC) instead of "The requested operation requires elevation".
+> - The right-click menu follows Windows 11's File Explorer: "Run as administrator" is a row under Open, for shortcuts and on the desktop too.
+>
+> Download: [releases of this fork](https://github.com/ximmo77/rustyfiles/releases). The programs are not signed.
+
 <p align="center">
   <b>English</b> ·
   <a href="README.zh-CN.md">简体中文</a> ·
