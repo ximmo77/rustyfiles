@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/addons.json";
+/// OFFLINE BUILD: the answer to everything that would have been fetched from the internet.
+pub const OFFLINE: &str = "Downloads are removed from this offline build.";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Manifest {
@@ -498,79 +499,9 @@ pub fn newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
-/// How long one request may take to bring its body. It covers the WHOLE body, not a pause in it, which is why a download asks
-/// again for the rest when it runs out ([`download`]).
-const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-fn agent() -> ureq::Agent {
-    agent_with(BODY_LIMIT)
-}
-
-fn agent_with(body_limit: std::time::Duration) -> ureq::Agent {
-    let mut config = ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .timeout_recv_body(Some(body_limit))
-        .http_status_as_error(false)
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
-    if let Some(proxy) = proxy() {
-        config = config.proxy(Some(proxy));
-    }
-    config.build().into()
-}
-
-/// The proxy the user's own traffic goes through, if there is one. ureq reads only the environment on its own (issue 1477: with
-/// a global proxy on, the add-on list still ended in "timeout: connect", because that proxy lives in Windows' settings). The
-/// environment still comes first (ALL_PROXY, HTTPS_PROXY, HTTP_PROXY; a SOCKS5 URL passes as it is), as ureq would take it, so
-/// that Windows' system proxy from the registry never overrides it.
-fn proxy() -> Option<ureq::Proxy> {
-    if let Some(from_env) = ureq::Proxy::try_from_env() {
-        return Some(from_env);
-    }
-    #[cfg(windows)]
-    {
-        windows_proxy().and_then(|server| ureq::Proxy::new(&server).ok())
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-/// Windows' system proxy as a URL for [`proxy`]: `ProxyEnable` switches it on, `ProxyServer` is either `host:port` for every
-/// protocol or a `;`-separated list of `protocol=host:port`. A proxy entry is reached as plain HTTP (or SOCKS5, for `socks=`),
-/// whatever protocol it serves.
-#[cfg(windows)]
-fn windows_proxy() -> Option<String> {
-    let key = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings").ok()?;
-    if key.get_u32("ProxyEnable").ok()? == 0 {
-        return None;
-    }
-    proxy_url(&key.get_string("ProxyServer").ok()?)
-}
-
-/// The proxy address out of a `ProxyServer` value: the first entry that names a usable protocol, or the bare `host:port`
-/// that counts for every protocol.
-fn proxy_url(server: &str) -> Option<String> {
-    for part in server.split(';') {
-        let (protocol, address) = match part.trim().split_once('=') {
-            Some((p, a)) => (p.trim().to_ascii_lowercase(), a.trim()),
-            None => ("http".to_string(), part.trim()),
-        };
-        let scheme = match protocol.as_str() {
-            "http" | "https" => "http",
-            "socks" | "socks5" => "socks5",
-            _ => continue,
-        };
-        if !address.is_empty() {
-            return Some(format!("{scheme}://{address}"));
-        }
-    }
-    None
-}
-
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_manifest() -> Result<Manifest, String> {
-    let from = std::env::var("RUSTYFILES_ADDONS_MANIFEST").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| MANIFEST_URL.to_string());
+    let from = std::env::var("RUSTYFILES_ADDONS_MANIFEST").ok().filter(|s| !s.is_empty()).ok_or(OFFLINE)?;
     serde_json::from_slice(&read_source(&from)?).map_err(|e| e.to_string())
 }
 
@@ -581,18 +512,9 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 
 /// [`read_source`] with its own size limit. A list longer than the limit is an error that says so: it was cut at the limit before,
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
-pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source_max(from: &str, _max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
-        let resp = agent().get(from).call().map_err(|e| e.to_string())?;
-        if resp.status().as_u16() != 200 {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-        let mut v = Vec::new();
-        resp.into_body().into_reader().take(max + 1).read_to_end(&mut v).map_err(|e| e.to_string())?;
-        if v.len() as u64 > max {
-            return Err(format!("the list is larger than {} MB", max >> 20));
-        }
-        Ok(v)
+        Err(OFFLINE.into())
     } else {
         std::fs::read(from).map_err(|e| format!("{from}: {e}"))
     }
@@ -606,62 +528,9 @@ pub struct Stats {
     pub downloads: u64,
 }
 
-/// The `owner/name` of a GitHub repository's address; `None` for any other address (an add-on kept elsewhere has no numbers).
-/// Only the characters GitHub allows in a name pass, because the text goes into an address.
-pub(crate) fn github_repo(source: &str) -> Option<String> {
-    let rest = source.trim().strip_prefix("https://github.com/")?;
-    let mut parts = rest.trim_end_matches('/').split('/');
-    let (owner, name) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() {
-        return None;
-    }
-    let name = name.strip_suffix(".git").unwrap_or(name);
-    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
-}
-
-/// The stars in GitHub's answer for a repository.
-fn stars_in(repo: &serde_json::Value) -> Option<u64> {
-    repo.get("stargazers_count")?.as_u64()
-}
-
-/// The downloads of every file of every release in one page of GitHub's list of releases.
-fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
-    let files = releases.as_array()?.iter().flat_map(|r| r.get("assets").and_then(|a| a.as_array()).into_iter().flatten());
-    Some(files.filter_map(|a| a.get("download_count")?.as_u64()).sum())
-}
-
-/// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
-fn github_json(path: &str) -> Result<serde_json::Value, String> {
-    let resp = agent_with(std::time::Duration::from_secs(20))
-        .get(format!("https://api.github.com/{path}"))
-        .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let mut v = Vec::new();
-    resp.into_body().into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&v).map_err(|e| e.to_string())
-}
-
-/// The numbers of the repository at `source`, from GitHub (blocking: call it off the UI thread). GitHub answers a computer
-/// without an account sixty times an hour, and each add-on costs two questions (one more for every hundred releases), so the
-/// page keeps what it read ([`keep_stats`]) and asks again only now and then.
-pub fn fetch_stats(source: &str) -> Result<Stats, String> {
-    let repo = github_repo(source).ok_or("not a GitHub repository")?;
-    let stars = stars_in(&github_json(&format!("repos/{repo}"))?).ok_or("no star count in the answer")?;
-    let mut downloads = 0;
-    for page in 1..=5 {
-        let list = github_json(&format!("repos/{repo}/releases?per_page=100&page={page}"))?;
-        downloads += downloads_in(&list).ok_or("no release list in the answer")?;
-        if list.as_array().map_or(0, Vec::len) < 100 {
-            break;
-        }
-    }
-    Ok(Stats { stars, downloads })
+/// OFFLINE BUILD: GitHub is not asked for stars and downloads.
+pub fn fetch_stats(_source: &str) -> Result<Stats, String> {
+    Err(OFFLINE.into())
 }
 
 /// The numbers read last, by add-on id, and how old that reading is: kept beside the add-ons, so the page shows them at once and
@@ -700,107 +569,29 @@ impl Sink<'_> {
         Ok(())
     }
 
-    /// From the file's start again (a server that does not continue a file sends it whole).
-    fn restart(&mut self) -> Result<(), String> {
-        use std::io::Seek;
-        self.out.set_len(0).map_err(|e| e.to_string())?;
-        self.out.rewind().map_err(|e| e.to_string())?;
-        self.hash = Sha256::new();
-        self.done = 0;
-        (self.progress)(0);
-        Ok(())
-    }
 }
 
-/// How one request for a file ended: the server sent all it had, or the transfer broke off (with the reason).
-enum Got {
-    All,
-    Cut(String),
-}
-
-/// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
-/// from where it stopped.
-fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
-    let from = sink.done;
-    let mut req = agent_with(body_limit).get(url);
-    if from > 0 {
-        req = req.header("Range", format!("bytes={from}-"));
+/// The bytes of `url` (a URL, or for testing a file path) into `to`, with the bytes so far told to `progress`; the SHA-256 of what
+/// was written. `total` is the size the list names (0: not known).
+///
+/// OFFLINE BUILD: a file path only; a web address is refused before any connection is made.
+pub(crate) fn download(url: &str, to: &Path, _total: u64, progress: &dyn Fn(u64), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Err(OFFLINE.into());
     }
-    let resp = match req.call() {
-        Ok(r) => r,
-        Err(e) => return Ok(Got::Cut(e.to_string())),
-    };
-    match (resp.status().as_u16(), from) {
-        (200, 0) | (206, _) => {}
-        (200, _) => sink.restart()?,
-        (status, _) => return Err(format!("HTTP {status}")),
-    }
-    let mut reader = resp.into_body().into_reader();
+    let out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut sink = Sink { out, hash: Sha256::new(), done: 0, progress };
+    let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancelled() {
             return Err("cancelled".into());
         }
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(Got::All),
-            Ok(n) => sink.take(&buf[..n])?,
-            Err(e) => return Ok(Got::Cut(e.to_string())),
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
         }
-    }
-}
-
-/// How many requests in a row may bring nothing new before a download is given up.
-const DRY_TRIES: u32 = 3;
-
-/// The bytes of `url` (a URL, or for testing a file path) into `to`, with the bytes so far told to `progress`; the SHA-256 of what
-/// was written. `total` is the size the list names (0: not known).
-///
-/// A TRANSFER THAT BREAKS OFF IS CONTINUED (issue 1042: "timeout: receive body" at every try, on a connection that brings 50 to
-/// 300 KB/s). The time limit of a request covers its whole body, so a 7 MB file never arrived within it, and each try began again
-/// from nothing. Now the next request asks for the rest (`Range`), the file and its hash go on from where they stood, and the
-/// download is given up only when [`DRY_TRIES`] requests in a row bring nothing. The SHA-256 check afterwards is unchanged, so a
-/// file put together wrongly is still refused.
-pub(crate) fn download(url: &str, to: &Path, total: u64, progress: &dyn Fn(u64), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
-    download_within(BODY_LIMIT, url, to, total, progress, cancelled)
-}
-
-/// [`download`] with the time one request may take (the tests use a short one).
-fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total: u64, progress: &dyn Fn(u64), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
-    let out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let mut sink = Sink { out, hash: Sha256::new(), done: 0, progress };
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if cancelled() {
-                return Err("cancelled".into());
-            }
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            sink.take(&buf[..n])?;
-        }
-    } else {
-        let mut dry = 0u32;
-        while total == 0 || sink.done < total {
-            let before = sink.done;
-            let why = match fetch(url, &mut sink, body_limit, cancelled)? {
-                Got::All if total == 0 || sink.done >= total => break,
-                Got::All => "the connection closed before the file was complete".to_string(),
-                Got::Cut(e) => e,
-            };
-            if sink.done > before {
-                dry = 0;
-            } else {
-                dry += 1;
-                if dry >= DRY_TRIES {
-                    return Err(why);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(400 * u64::from(dry)));
-            }
-            log::info!("add-on download: broke off at {} of {total} bytes ({why}); asking for the rest", sink.done);
-        }
+        sink.take(&buf[..n])?;
     }
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -971,34 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_github_repository_address_is_asked_for_numbers() {
-        assert_eq!(super::github_repo("https://github.com/gelenmedya/hyperdownload").as_deref(), Some("gelenmedya/hyperdownload"));
-        assert_eq!(super::github_repo("https://github.com/MertBak/battray/").as_deref(), Some("MertBak/battray"));
-        assert_eq!(super::github_repo("https://github.com/a/b.git").as_deref(), Some("a/b"));
-        assert_eq!(super::github_repo(""), None, "our first add-ons' tests have no source");
-        assert_eq!(super::github_repo("https://gitlab.com/a/b"), None);
-        assert_eq!(super::github_repo("https://github.com/a"), None);
-        assert_eq!(super::github_repo("https://github.com/a/b/tree/main"), None);
-        assert_eq!(super::github_repo("https://github.com/a/b?x=1"), None, "nothing but a name goes into the API's address");
-        assert_eq!(super::github_repo("https://github.com/a/.."), None);
-    }
-
-    #[test]
-    fn stars_and_downloads_are_read_from_githubs_answers() {
-        let repo = serde_json::json!({"full_name": "a/b", "stargazers_count": 77});
-        assert_eq!(super::stars_in(&repo), Some(77));
-        assert_eq!(super::stars_in(&serde_json::json!({"message": "API rate limit exceeded"})), None);
-        let releases = serde_json::json!([
-            {"tag_name": "v2", "assets": [{"name": "x64.zip", "download_count": 100}, {"name": "arm64.zip", "download_count": 20}]},
-            {"tag_name": "v1", "assets": [{"name": "x64.zip", "download_count": 3}]},
-            {"tag_name": "v0", "assets": []},
-        ]);
-        assert_eq!(super::downloads_in(&releases), Some(123), "every file of every release");
-        assert_eq!(super::downloads_in(&serde_json::json!([])), Some(0), "no release yet");
-        assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
-    }
-
-    #[test]
     fn a_start_entry_follows_the_add_on_and_leaves_other_shortcuts_alone() {
         use std::path::Path;
         let ours = |p: &Path| p.starts_with(r"C:\a\rustyfiles-addons");
@@ -1142,51 +905,6 @@ mod tests {
         assert!(newer("v0.2.0", "0.1.9"));
     }
 
-    /// A server on this machine that sends at most `chunk` bytes of `body` per request and then closes the connection, as a
-    /// transfer that breaks off; with `continues` it goes on from the `Range` asked for, without it it always starts again.
-    /// Returns its address and the count of requests it got.
-    fn breaking_server(body: Vec<u8>, chunk: usize, continues: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicU32>) {
-        stalling_server(body, chunk, continues, std::time::Duration::ZERO)
-    }
-
-    /// The same, but after its part the server keeps the connection open and silent for `stall` (a slow line: the request's time
-    /// runs out with the body unfinished).
-    fn stalling_server(body: Vec<u8>, chunk: usize, continues: bool, stall: std::time::Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicU32>) {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/addon.zip", listener.local_addr().unwrap());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let counted = hits.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut asked = 0usize;
-                let mut lines = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                while lines.read_line(&mut line).is_ok_and(|n| n > 2) {
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        asked = v.trim().trim_end_matches('-').parse().unwrap_or(0);
-                    }
-                    line.clear();
-                }
-                let from = if continues { asked.min(body.len()) } else { 0 };
-                let rest = &body[from..];
-                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
-                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
-                let _ = stream.write_all(&rest[..rest.len().min(chunk)]);
-                let _ = stream.flush();
-                if !stall.is_zero() && rest.len() > chunk {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(stall);
-                        drop(stream);
-                    });
-                }
-            }
-        });
-        (url, hits)
-    }
-
     /// The browser extension's zip is checked, unpacked into ONE folder that stays, and a second one replaces the first in place.
     #[test]
     fn the_extension_is_unpacked_into_a_folder_that_stays() {
@@ -1282,67 +1000,13 @@ mod tests {
         std::env::temp_dir().join(format!("rf-addon-{}-{name}", std::process::id()))
     }
 
-    /// Issue 1042: a connection that drops after every 300 KB still brings the whole megabyte, in four requests, and it is the
-    /// same file.
     #[test]
-    fn a_download_that_breaks_off_goes_on_from_where_it_stopped() {
-        let body: Vec<u8> = (0..1_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        let (url, hits) = breaking_server(body.clone(), 300_000, true);
-        let to = scratch_file("resume.zip");
-        let told = std::cell::Cell::new(0u64);
-        let sha = download(&url, &to, body.len() as u64, &|n| told.set(n), &|| false).unwrap();
-        assert_eq!(sha, sha_of(&body));
-        assert_eq!(std::fs::read(&to).unwrap(), body);
-        assert_eq!(told.get(), body.len() as u64);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 4);
-        let _ = std::fs::remove_file(&to);
-    }
-
-    /// The report itself (issue 1042): the request's time runs out with part of the body there ("timeout: receive body"). The next
-    /// request brings the rest.
-    #[test]
-    fn a_download_whose_request_runs_out_of_time_goes_on_too() {
-        let body: Vec<u8> = (0..400_000u32).map(|i| (i.wrapping_mul(40_503) >> 8) as u8).collect();
-        let (url, hits) = stalling_server(body.clone(), 150_000, true, std::time::Duration::from_secs(4));
-        let to = scratch_file("slow.zip");
-        let sha = download_within(std::time::Duration::from_millis(700), &url, &to, body.len() as u64, &|_| {}, &|| false).unwrap();
-        assert_eq!(sha, sha_of(&body));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 3);
-        let _ = std::fs::remove_file(&to);
-    }
-
-    /// A server that brings nothing is given up after a few requests, with an error.
-    #[test]
-    fn a_download_that_brings_nothing_is_given_up() {
-        let (url, hits) = breaking_server(vec![7u8; 50_000], 0, true);
-        let to = scratch_file("dry.zip");
-        assert!(download(&url, &to, 50_000, &|_| {}, &|| false).is_err());
-        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), DRY_TRIES);
-        let _ = std::fs::remove_file(&to);
-    }
-
-    /// A server that cannot continue a file starts it again each time: the file never grows past the first part, and that ends
-    /// too (no endless asking), with nothing wrong left as if it were whole.
-    #[test]
-    fn a_server_that_always_starts_again_does_not_keep_the_download_going_for_ever() {
-        let (url, hits) = breaking_server(vec![9u8; 100_000], 30_000, false);
-        let to = scratch_file("again.zip");
-        assert!(download(&url, &to, 100_000, &|_| {}, &|| false).is_err());
-        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1 + DRY_TRIES);
-        let _ = std::fs::remove_file(&to);
-    }
-
-    #[test]
-    fn the_registry_proxy_value_turns_into_a_proxy_url() {
-        // one proxy for every protocol
-        assert_eq!(proxy_url("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
-        // per-protocol entries: the proxy itself is still plain HTTP
-        assert_eq!(proxy_url("http=10.0.0.2:8080;https=10.0.0.2:8080").as_deref(), Some("http://10.0.0.2:8080"));
-        // SOCKS5, as WinINET writes it
-        assert_eq!(proxy_url("socks=10.0.0.3:1080").as_deref(), Some("socks5://10.0.0.3:1080"));
-        // entries of protocols we cannot speak are skipped
-        assert_eq!(proxy_url("ftp=10.0.0.4:21;http=10.0.0.4:8080").as_deref(), Some("http://10.0.0.4:8080"));
-        assert!(proxy_url(";=;").is_none());
+    fn a_web_address_is_refused_without_a_connection() {
+        let to = scratch_file("offline.zip");
+        assert_eq!(download("https://example.com/a.zip", &to, 0, &|_| {}, &|| false).unwrap_err(), OFFLINE);
+        assert!(!to.exists());
+        assert_eq!(read_source_max("https://example.com/list.json", 1 << 20).unwrap_err(), OFFLINE);
+        assert_eq!(fetch_stats("https://github.com/a/b").unwrap_err(), OFFLINE);
     }
 
     #[test]

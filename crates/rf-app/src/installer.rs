@@ -8,8 +8,6 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use velopack::sources::{GithubSource, UpdateSource};
-use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
@@ -61,7 +59,8 @@ pub fn startup() {
     let dismissed = crate::settings::Settings::dismissed_update_only();
     let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        // (offline build: a package left behind by an official copy is never applied by itself)
+        .set_auto_apply_on_startup(false && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -195,44 +194,6 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
     releases.iter().any(|(tag, notes)| version_parts(tag).is_some_and(|v| v > cur && v <= tgt) && notes.contains(IMPORTANT_MARK))
 }
 
-/// The waiting version whose release notes were already read by [`learn_importance`].
-static IMPORTANCE_LEARNED: Mutex<Option<String>> = Mutex::new(None);
-
-/// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
-/// when an update was downloaded; on any failure the update is an ordinary one. Blocking. The same waiting version is asked about
-/// once. Every check used to spend one more GitHub call on notes it had already read (issue 3701).
-fn learn_importance(target: &str) {
-    if IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(target) {
-        return;
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let answer = agent
-        .get(api)
-        .header("User-Agent", format!("rustyfiles/{}", version()))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()
-        .filter(|r| r.status() == 200)
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned());
-    let learned = answer.is_some();
-    let releases: Vec<(String, String)> = answer
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
-        .collect();
-    let important = any_important(&releases, &version(), target);
-    if important {
-        log::info!("update: {target} is an important update");
-    }
-    *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
-    if learned {
-        *IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.to_string());
-    }
-}
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
 static AVAILABLE: Mutex<Option<UpdateInfo>> = Mutex::new(None);
@@ -307,36 +268,14 @@ fn update_channel() -> crate::settings::UpdateChannel {
     }
 }
 
-/// The GitHub source with the channel's releases kept and the rest left out. Velopack's source knows only "pre-releases or
-/// not", which cannot tell a beta from a nightly build: without this, a Canary copy would take a nightly build the day one
-/// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
-struct ChannelSource {
-    inner: GithubSource,
-    channel: crate::settings::UpdateChannel,
-}
-
-impl UpdateSource for ChannelSource {
-    fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
-        let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
-        Ok(feed)
-    }
-    fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
-        self.inner.download_release_entry(asset, local_file, progress_sender)
-    }
-}
-
 /// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
 pub fn is_beta(version: &str) -> bool {
     version.split('+').next().unwrap_or("").contains('-')
 }
 
+/// OFFLINE BUILD: there is no update source, so nothing asks GitHub for a release and nothing is downloaded or applied.
 fn manager() -> Option<UpdateManager> {
-    // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
-    // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
-    let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
-    let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
+    None
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -495,7 +434,7 @@ fn check_with(download: bool, quiet: bool) {
         return;
     }
     if let Some(ready) = &waiting {
-        learn_importance(&ready.Version);
+        log::info!("update: {} waits for the restart", ready.Version);
     }
     if !(quiet && waiting.is_some()) {
         set(State::Checking);
@@ -585,11 +524,7 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     match result {
         Ok(()) => {
             *PENDING.lock().unwrap() = Some(info);
-            // Ready first: the importance lookup is a network call of its own, and while it ran
-            // the card still said the update was downloading (issue 3319). The callers redraw
-            // once more when this returns, so an important update still gets its louder card.
-            set(State::Ready(v.clone()));
-            learn_importance(&v);
+            set(State::Ready(v));
         }
         Err(e) => set(State::Failed(e.to_string())),
     }
@@ -597,40 +532,9 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 
 /// Starts the background checks: soon after start, then every 2 hours (when auto-download is
 /// on; the Check button works either way). Calls `changed` on the UI thread after each.
-pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App) + 'static) {
-    // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
-    let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
-    // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
-    // so too)
-    if rf_win::package::is_packaged() && !fake {
-        log::info!("store edition: package {}", rf_win::package::full_name().unwrap_or_default());
-        set(State::Store);
-    }
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        let mut wait = Duration::from_secs(if fake { 2 } else { 30 });
-        loop {
-            cx.background_executor().timer(wait).await;
-            // a file manager stays open for days: a long gap meant releases waited a day to arrive
-            // (GitHub allows 60 unauthenticated calls an hour; this is one call every two hours)
-            wait = Duration::from_secs(2 * 3600);
-            let (auto, channel) = cx.update(|cx| {
-                let s = cx.global::<crate::settings::Settings>();
-                (s.auto_update, s.beta_updates)
-            });
-            set_update_channel(channel);
-            if !auto {
-                continue;
-            }
-            let run = cx.background_executor().spawn(async { check_quietly(true) });
-            redraw_while_busy(cx).await;
-            run.await;
-            cx.update(|cx| changed(cx));
-        }
-    })
-    .detach();
+pub fn spawn_checks(_cx: &mut gpui_kit::App, _changed: impl Fn(&mut gpui_kit::App) + 'static) {
+    // OFFLINE BUILD: no background update checks
+    set(State::NotInstalled);
 }
 
 /// Redraws the windows a few times a second while a check or download runs (progress on About).
@@ -950,20 +854,6 @@ mod tests {
         assert!(!asks_at_first_start(false, false, true), "the Store edition: Settings or Quick setup");
     }
     use std::time::Duration;
-
-    /// Manual, needs the network: the update source's TLS setup (vendor/velopack: Windows' certificate store, issue 121) reaches
-    /// GitHub. `cargo test -p rf-app --lib installer::tests::github_answers_through_the_windows_store -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn github_answers_through_the_windows_store() {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
-            .build()
-            .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
-        println!("{} bytes", body.len());
-        assert!(body.contains("releases.win.json"));
-    }
 
     /// The patch step after a delta download has no percent: the card says the update is being
     /// prepared instead of standing at the last download percent (issue 3319).

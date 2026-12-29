@@ -10,8 +10,6 @@ use serde::Deserialize;
 
 use crate::addons::{FileRef, Maker};
 
-pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes.json";
-
 /// A `theme.toml` is a few KB of colours: a download that goes past this is not one, and is stopped.
 const MAX_FILE: u64 = 256 * 1024;
 /// The theme list's size limit: the list is about 1.2 MB with its 1951 themes, so 8 MB leaves room to grow (it was read with the
@@ -57,7 +55,7 @@ impl ThemeInfo {
 
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_list() -> Result<ThemeList, String> {
-    let from = std::env::var("RUSTYFILES_THEMES_MANIFEST").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| MANIFEST_URL.to_string());
+    let from = std::env::var("RUSTYFILES_THEMES_MANIFEST").ok().filter(|s| !s.is_empty()).ok_or(crate::addons::OFFLINE)?;
     serde_json::from_slice(&crate::addons::read_source_max(&from, MAX_LIST)?).map_err(|e| e.to_string())
 }
 

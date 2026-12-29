@@ -147,7 +147,7 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
     }
     st.stats_asked = true;
     let keep = if std::mem::take(&mut st.fresh_stats) { STATS_KEEP_ON_REFRESH } else { STATS_KEEP };
-    let wanted: Vec<(String, String)> = list.iter().filter(|a| addons::github_repo(&a.source).is_some()).map(|a| (a.id.clone(), a.source.clone())).collect();
+    let wanted: Vec<(String, String)> = list.iter().filter(|a| a.source.starts_with("https://github.com/")).map(|a| (a.id.clone(), a.source.clone())).collect();
     if wanted.is_empty() {
         return;
     }
